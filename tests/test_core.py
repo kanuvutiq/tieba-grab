@@ -430,6 +430,19 @@ def test_extract_outlinks():
           "excludes tieba/baidu's own domains")
 
 
+def test_extract_outlinks_survives_an_unparseable_url_shaped_string():
+    """A real, confirmed live crash found on this warrior family's
+    newsmth-grab sibling: some real free text produces a URL-shaped
+    substring urlsplit() raises ValueError on ('Invalid IPv6 URL')
+    instead of just finding no hostname -- this must never abort
+    extraction of the other, real outlinks in the same text."""
+    outlinks = tiebacore.extract_outlinks(
+        ["bad http://example.com·[FROM: 1.2.3.4] but good https://real.example/x"])
+    assert outlinks == ["https://real.example/x"]
+    print("test_core: extract_outlinks skips a URL-shaped string urlsplit "
+          "can't parse, instead of crashing the whole extraction")
+
+
 def test_frag_type_mapping():
     """Every documented content-fragment type (confirmed live against
     aiotieba's own type enum) maps to the right structured representation."""
@@ -508,6 +521,7 @@ def main():
     test_avatars_fetched_for_post_and_comment_authors_deduped_by_portrait()
     test_avatar_dedup_survives_the_api_s_volatile_cache_busting_suffix()
     test_extract_outlinks()
+    test_extract_outlinks_survives_an_unparseable_url_shaped_string()
     test_frag_type_mapping()
     test_warc_output_shape()
     print("test_core: all assertions passed")
