@@ -138,7 +138,7 @@ from a small sample, not a precise one.
 ## 4. Test status
 
 ```
-$ python3 tests/test_core.py      # 10 assertions, all pass
+$ python3 tests/test_core.py      # 14 assertions, all pass
 $ python3 tests/test_pipeline.py  # 8 assertions, all pass
 ```
 
@@ -155,6 +155,23 @@ installed, archived a real thread (including its sub-replies and images),
 uploaded a valid WARC via the real rsync daemon under the correct naming
 convention, got a tracker `done` confirmation. The WARC passes
 `warcio check`.
+
+**Two real bugs found and fixed after this round of validation:**
+
+* A sibling project (`newsmth-grab`), while adding the identical
+  outlinks feature this project already had, found that `urlsplit()` can
+  raise `ValueError` ("Invalid IPv6 URL") on some real URL-shaped text
+  instead of just finding no hostname -- a previously undiscovered latent
+  crash risk in `extract_outlinks()`, present here too (just never
+  triggered by this project's own sampled real content). Fixed with a
+  `try/except`, with a regression test.
+* `archive_thread`'s page loop relied only on the server's own
+  `total_page` (or an empty `post_list`) to stop, and `fetch_comments_all`'s
+  sub-reply ("楼中楼") pagination relied only on an empty `subpost_list` --
+  unlike every other paginated loop in this project family, which caps
+  itself at some `max_pages` as a safety net against a response that
+  never actually terminates. Added `max_pages=2000` defaults to both,
+  with a regression test for each.
 
 ## 5. Still open
 
