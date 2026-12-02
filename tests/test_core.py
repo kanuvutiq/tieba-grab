@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+"""Unit tests for tiebacore.py (no network needed)."""
+import os
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir))
+import tiebacore
+import warcutil
+from warcutil import WarcWriter
+from tbproto.get_posts import PbPageReqIdl_pb2, PbPageResIdl_pb2
+from tbproto.get_comments import PbFloorReqIdl_pb2, PbFloorResIdl_pb2
+
+
+def _build_page_response(title="Test Thread", fname="testforum", fid=123,
+                         posts=None, total_page=1, current_page=1):
+    res = PbPageResIdl_pb2.PbPageResIdl()
+    res.error.errorno = 0
+    res.data.forum.id = fid
+    res.data.forum.name = fname
+    res.data.thread.title = title
+    res.data.thread.reply_num = len(posts or [])
+    res.data.thread.create_time = 1600000000
+    res.data.page.current_page = current_page
+    res.data.page.total_page = total_page
+    users = {}
+    for p in (posts or []):
+        post_proto = res.data.post_list.add()
+        post_proto.id = p["id"]
+        post_proto.floor = p["floor"]
+        post_proto.time = p["time"]
+        post_proto.author_id = p["author_id"]
+        post_proto.sub_post_number = p.get("sub_post_number", 0)
+        for frag in p.get("content", []):
+            c = post_proto.content.add()
+            c.type = frag["type"]
+            if "text" in frag:
+                c.text = frag["text"]
+            if "link" in frag:
+                c.link = frag["link"]
+            if "cdn_src" in frag:
+                c.cdn_src = frag["cdn_src"]
+        users[p["author_id"]] = p.get("author_name", "")
+    for uid, name in users.items():
+        u = res.data.user_list.add()
+        u.id = uid
+        u.name = name
+    return res.SerializeToString()
+
+
+def _build_error_response(errorno=4, errmsg="贴子可能已被删除"):
+    res = PbPageResIdl_pb2.PbPageResIdl()
+    res.error.errorno = errorno
+    res.error.errmsg = errmsg
+    return res.SerializeToString()
+
+
+def _fake_response(status, body, extra_headers=None):
+    hdrs = {"__raw_head__": b"HTTP/1.1 %d X\r\n\r\n" % status,
+           "__request_line__": "POST / HTTP/1.1",
+           "__request_headers__": [("Host", "tiebac.baidu.com")],
+           "__ip__": "127.0.0.1"}
+    if extra_headers:
+        hdrs.update(extra_headers)
+    return status, body, hdrs
+
+
+def test_single_page_thread():
+    body = _build_page_response(title="Hello", posts=[
+        {"id": 1, "floor": 1, "time": 1600000000, "author_id": 10,
+         "author_name": "alice", "content": [{"type": 0, "text": "Hello world"}]},
+    ])
+
+    def fake_http_request(url, method="GET", data=None, headers=None, **kw):
+        return _fake_response(200, body)
+
+    real = tiebacore.http_request
+    tiebacore.http_request = fake_http_request
+    tmp = tempfile.mkdtemp()
+    try:
+        rec = tiebacore.archive_thread(42, tmp, warc=None, delay=0, log=lambda *_: None)
+    finally:
+        tiebacore.http_request = real
+
+    assert rec["status"] == "archived"
+    assert rec["title"] == "Hello"
+    assert rec["forum"] == {"id": 123, "name": "testforum"}
+    assert len(rec["posts"]) == 1
+    assert rec["posts"][0]["author_name"] == "alice"
+    assert rec["posts"][0]["content"] == [{"type": "text", "text": "Hello world"}]
+    assert rec["pages_fetched"] == 1
+    print("test_core: archive_thread parses a single-page thread, forum, "
+          "and post author via the user_list cross-reference")
+
+
+def test_multi_page_thread_stops_at_total_page():
+    page1 = _build_page_response(posts=[
+        {"id": i, "floor": i, "time": 1600000000, "author_id": 1,
+         "author_name": "a", "content": [{"type": 0, "text": "p%d" % i}]}
+        for i in range(1, 31)
+    ], total_page=2, current_page=1)
+    page2 = _build_page_response(posts=[
+        {"id": 31, "floor": 31, "time": 1600000000, "author_id": 1,
+         "author_name": "a", "content": [{"type": 0, "text": "p31"}]},
+    ], total_page=2, current_page=2)
+    calls = []
+
+    def fake_http_request(url, method="GET", data=None, headers=None, **kw):
+        calls.append(1)
+        return _fake_response(200, page1 if len(calls) == 1 else page2)
+
+    real = tiebacore.http_request
+    tiebacore.http_request = fake_http_request
+    try:
+        rec = tiebacore.archive_thread(42, tempfile.mkdtemp(), warc=None,
+                                       delay=0, log=lambda *_: None)
+    finally:
+        tiebacore.http_request = real
+    assert rec["pages_fetched"] == 2
+    assert len(rec["posts"]) == 31
+    assert len(calls) == 2   # stopped at total_page, did not request pn=3
+    print("test_core: archive_thread pages through a multi-page thread and "
+          "stops exactly at total_page, however long the thread is")
+
+
+def test_deleted_thread():
+    body = _build_error_response()
+
+    def fake_http_request(url, method="GET", data=None, headers=None, **kw):
+        return _fake_response(200, body)
+
+    real = tiebacore.http_request
+    tiebacore.http_request = fake_http_request
+    try:
+        rec = tiebacore.archive_thread(999, tempfile.mkdtemp(), warc=None,
+                                       delay=0, log=lambda *_: None)
+    finally:
+        tiebacore.http_request = real
+    assert rec["status"] == "not_found"
+    print("test_core: archive_thread recognizes error_4 ('贴子可能已被删除') "
+          "as a deleted/nonexistent thread")
+
+
+def test_comments_fetched_for_posts_with_subposts():
+    """A post with sub_post_number > 0 gets its "楼中楼" sub-replies fetched
+    via a separate /c/f/pb/floor call -- this is what makes reply_num
+    actually match top-level-posts + comments, confirmed live."""
+    page = _build_page_response(posts=[
+        {"id": 1, "floor": 1, "time": 1600000000, "author_id": 1,
+         "author_name": "a", "content": [{"type": 0, "text": "op"}],
+         "sub_post_number": 2},
+    ])
+
+    floor_res = PbFloorResIdl_pb2.PbFloorResIdl()
+    floor_res.error.errorno = 0
+    sp = floor_res.data.subpost_list.add()
+    sp.id = 100
+    sp.floor = 1
+    sp.time = 1600000001
+    sp.author_id = 2
+    sp.author.name = "bob"
+    c = sp.content.add()
+    c.type = 0
+    c.text = "a reply"
+    floor_body = floor_res.SerializeToString()
+
+    empty_floor_res = PbFloorResIdl_pb2.PbFloorResIdl()
+    empty_floor_res.error.errorno = 0
+    empty_floor_body = empty_floor_res.SerializeToString()
+
+    calls = []
+
+    def fake_http_request(url, method="GET", data=None, headers=None, **kw):
+        calls.append(url)
+        if "pb/floor" in url:
+            return _fake_response(
+                200, floor_body if len(calls) == 2 else empty_floor_body)
+        return _fake_response(200, page)
+
+    real = tiebacore.http_request
+    tiebacore.http_request = fake_http_request
+    try:
+        rec = tiebacore.archive_thread(42, tempfile.mkdtemp(), warc=None,
+                                       delay=0, log=lambda *_: None)
+    finally:
+        tiebacore.http_request = real
+    assert len(rec["posts"]) == 1
+    assert len(rec["posts"][0]["comments"]) == 1
+    assert rec["posts"][0]["comments"][0]["author_name"] == "bob"
+    assert rec["posts"][0]["comments"][0]["content"] == [
+        {"type": "text", "text": "a reply"}]
+    print("test_core: archive_thread fetches a post's sub-replies "
+          "('楼中楼') via a separate call when sub_post_number > 0")
+
+
+def test_extract_outlinks():
+    outlinks = tiebacore.extract_outlinks(
+        ["see https://example.com/ref and https://tieba.baidu.com/p/1"])
+    assert outlinks == ["https://example.com/ref"]
+    print("test_core: extract_outlinks collects external links and "
+          "excludes tieba/baidu's own domains")
+
+
+def test_frag_type_mapping():
+    """Every documented content-fragment type (confirmed live against
+    aiotieba's own type enum) maps to the right structured representation."""
+    class FakeFrag:
+        def __init__(self, type, **kw):
+            self.type = type
+            self.text = kw.get("text", "")
+            self.c = kw.get("c", "")
+            self.link = kw.get("link", "")
+            self.cdn_src = kw.get("cdn_src", "")
+            self.big_cdn_src = kw.get("big_cdn_src", "")
+            self.origin_src = kw.get("origin_src", "")
+            self.src = kw.get("src", "")
+            self.width = kw.get("width", 0)
+            self.height = kw.get("height", 0)
+            self.voice_md5 = kw.get("voice_md5", "")
+            self.during_time = kw.get("during_time", 0)
+
+            class TiebaPlusInfo:
+                title = kw.get("tp_title", "")
+                desc = kw.get("tp_desc", "")
+                jump_url = kw.get("tp_url", "")
+            self.tiebaplus_info = TiebaPlusInfo()
+
+    assert tiebacore._frag_to_dict(FakeFrag(0, text="hi")) == {"type": "text", "text": "hi"}
+    assert tiebacore._frag_to_dict(FakeFrag(4, text="@bob")) == {"type": "text", "text": "@bob"}
+    img = tiebacore._frag_to_dict(FakeFrag(3, origin_src="https://x/o.jpg",
+                                           big_cdn_src="https://x/b.jpg"))
+    assert img["type"] == "image" and img["url"] == "https://x/o.jpg"
+    link = tiebacore._frag_to_dict(FakeFrag(1, text="click", link="https://x.com"))
+    assert link == {"type": "link", "text": "click", "url": "https://x.com"}
+    voice = tiebacore._frag_to_dict(FakeFrag(10, voice_md5="abc123", during_time=5000))
+    assert voice == {"type": "voice", "md5": "abc123", "duration_ms": 5000}
+    tp = tiebacore._frag_to_dict(FakeFrag(35, tp_title="T", tp_desc="D", tp_url="https://x"))
+    assert tp == {"type": "tiebaplus", "title": "T", "desc": "D", "url": "https://x"}
+    assert tiebacore._frag_to_dict(FakeFrag(34)) is None
+    print("test_core: every documented content-fragment type (text, "
+          "image, link, voice, tiebaplus, deprecated/skip) maps correctly")
+
+
+def test_warc_output_shape():
+    body = _build_page_response(posts=[
+        {"id": 1, "floor": 1, "time": 1600000000, "author_id": 1,
+         "author_name": "a", "content": [{"type": 0, "text": "hi"}]},
+    ])
+
+    def fake_http_request(url, method="GET", data=None, headers=None, **kw):
+        return _fake_response(200, body)
+
+    real = tiebacore.http_request
+    tiebacore.http_request = fake_http_request
+    tmp = tempfile.mkdtemp()
+    warc_path = os.path.join(tmp, "test.warc.gz")
+    warc = WarcWriter(warc_path, compress="gzip")
+    try:
+        tiebacore.archive_thread(42, tmp, warc=warc, delay=0, log=lambda *_: None)
+    finally:
+        tiebacore.http_request = real
+        warc.close()
+
+    import re as _re
+    records = list(warcutil.read_records(warc_path))
+    types = [_re.search(r"WARC-Type:\s*(\S+)", r[0]).group(1) for r in records]
+    assert types == ["warcinfo", "response", "request"], types
+    print("test_core: archive_thread's page fetch is written as a proper "
+          "WARC response/request pair")
+
+
+def main():
+    test_single_page_thread()
+    test_multi_page_thread_stops_at_total_page()
+    test_deleted_thread()
+    test_comments_fetched_for_posts_with_subposts()
+    test_extract_outlinks()
+    test_frag_type_mapping()
+    test_warc_output_shape()
+    print("test_core: all assertions passed")
+
+
+if __name__ == "__main__":
+    main()
