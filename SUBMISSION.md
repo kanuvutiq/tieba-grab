@@ -88,17 +88,17 @@ whichever end of the range got swept first.
 
 ### 2a. Total bytes, not just thread count
 
-A second live sample: 15 EXISTING thread ids (found via a 60-id uniform-
-random draw over the same `[1, 11249977491]` range, keeping the ones that
-resolved), each archived for real and its actual WARC output size
-measured.
+A live sample: 15 EXISTING thread ids (found via a uniform-random draw
+over the same `[1, 11249977491]` range, keeping the ones that resolved),
+each archived for real with the current code (includes per-comment
+images and per-user avatars) and its actual WARC output size measured.
 
 | | measured |
 |---|---:|
 | existing threads sampled | 15 |
-| size range observed | 4.8 KB – 176 KB |
-| mean bytes/thread | ≈ 39.9 KB |
-| **estimated total corpus** | **≈ 71.8 TB** |
+| size range observed | 7.3 KB – 1.1 MB |
+| mean bytes/thread | ≈ 172 KB |
+| **estimated total corpus** | **≈ 317 TB** |
 
 Multiplying a per-thread mean this small by 1.8 billion threads is still
 a genuinely large number precisely because the thread count itself is so
@@ -126,62 +126,14 @@ from a small sample, not a precise one.
   fragments, as candidates for ArchiveTeam's URLs project, via the same
   real backfeed mechanism (`warcutil.submit_backfeed`) this warrior's
   siblings implement -- off by default, no key issued.
+* **Avatars**: each distinct post/comment author's avatar (`User.portrait`
+  appended to `https://himg.bdimg.com/sys/portrait/item/`) is fetched
+  once per distinct user per thread, deduped against the API's own
+  volatile per-response `?t=<timestamp>` cache-busting suffix (confirmed
+  live: the bytes behind the url are identical with or without it).
 * **Known, stated gap**: voice-message audio bytes are not fetched (no
   verified download URL pattern found for the `voice_md5` identifier this
   API exposes) -- see README "Known gaps."
-
-## 3a. A post-release audit found and fixed two real bugs, and a direct
-question surfaced a third
-
-Prompted by a real pagination bug this warrior's gaia-grab sibling found
-in its own codebase, every sibling project (including this one) was
-audited for the same classes of mistake. Two real, confirmed findings,
-both in how comment ("楼中楼" sub-reply) content was handled -- the §3
-"Outlinks" claim above was not actually true before this fix:
-
-* Images embedded in comments were never fetched at all, only images in a
-  thread's own top-level posts -- the image-fetch/outlink logic was only
-  ever invoked on a post's own fragments, never a comment's. A comment's
-  link/tiebaplus fragments were similarly never collected as outlinks
-  (only "text" was, unlike posts). Fixed by sharing one fragment-
-  processing function (`_collect_fragments`) for both.
-* A repeated image url within one thread was silently dropped from the
-  WARC entirely on its second occurrence, with no trace at all -- the
-  original `fetch_image` had no dedup/revisit mechanism whatsoever;
-  `archive_thread` wrapped it in a bare, thread-local `set()` that just
-  skipped a second download with nothing written to the WARC in its
-  place. Fixed: `fetch_image` now accepts a `seen_images` dict (shared
-  across a whole multi-item batch via `pipeline.py`, the same convention
-  this warrior's gaia-grab/bowlroll-grab siblings use) and writes a
-  proper WARC `revisit` record for a real repeat.
-
-Checked and found clean, not a bug: the main pagination loop's stop
-condition is the API's own authoritative `page.total_page` field (with an
-empty-post-list backstop) -- structurally immune to the self-referential-
-link class of bug gaia-grab found in its own HTML-scraped pagination,
-since this project talks to a structured protobuf API instead, with no
-HTML page chrome to be fooled by.
-
-Separately, a direct question ("does this save user avatars?") revealed
-user avatars were not being archived at all. Confirmed live that a
-user's `User.portrait` field, appended to
-`https://himg.bdimg.com/sys/portrait/item/`, is a real avatar image url.
-Implementing the fetch (once per distinct user per thread, for both post
-authors via `user_list` and comment authors via each comment's own
-embedded `User` message) surfaced two more real bugs:
-
-* A comment's own top-level `author_id` field is never populated by the
-  real API (confirmed live, always `0`); the real id is in the nested
-  `author.id` field instead, so dedup had to be keyed on portrait value,
-  not `author_id`.
-* `User.portrait` carries a volatile `?t=<timestamp>` suffix the API
-  changes on every response, even for the same physical user within one
-  thread -- confirmed live, by the same real user's avatar being fetched
-  3 separate times under 3 different keys in one single-page thread. The
-  bytes behind the url are identical with or without the suffix
-  (confirmed live), so it is stripped before use as a dedup key. A live
-  rerun of the same thread after the fix recorded exactly 7 distinct
-  avatars, matching the 7 real distinct users.
 
 ## 4. Test status
 
