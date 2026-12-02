@@ -86,6 +86,27 @@ run (which is the realistic outcome for most of this id space, for a long
 time) samples broadly rather than being permanently biased toward
 whichever end of the range got swept first.
 
+### 2a. Total bytes, not just thread count
+
+A second live sample: 15 EXISTING thread ids (found via a 60-id uniform-
+random draw over the same `[1, 11249977491]` range, keeping the ones that
+resolved), each archived for real and its actual WARC output size
+measured.
+
+| | measured |
+|---|---:|
+| existing threads sampled | 15 |
+| size range observed | 4.8 KB – 176 KB |
+| mean bytes/thread | ≈ 39.9 KB |
+| **estimated total corpus** | **≈ 71.8 TB** |
+
+Multiplying a per-thread mean this small by 1.8 billion threads is still
+a genuinely large number precisely because the thread count itself is so
+large -- the same "modest average, enormous multiplier" shape as
+deviantart-items' own corpus, not a sign of an inflated per-item figure.
+As with §2's own count estimate, this is an order-of-magnitude figure
+from a small sample, not a precise one.
+
 ## 3. Comprehensiveness
 
 * **Every post, across every page, regardless of thread length** -- paged

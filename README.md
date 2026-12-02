@@ -84,6 +84,14 @@ version: on the order of 1.8 billion real threads, estimated from a live
 density sample -- not a corpus any single operator finishes quickly,
 stated plainly rather than hidden).
 
+## Corpus size: total bytes, not just thread count
+
+A live sample of 15 real existing threads (actual WARC output size
+measured) averaged ≈39.9 KB/thread (range: 4.8 KB – 176 KB). Times the
+≈1.8 billion thread estimate above: **≈71.8 TB total** -- an
+order-of-magnitude figure from a small sample, same as the count estimate
+it's built on. See `SUBMISSION.md` §2a for the full methodology.
+
 ## Known gaps
 
 * **Voice messages**: metadata (md5, duration) recorded; audio bytes not
