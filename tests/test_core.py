@@ -40,11 +40,13 @@ def _build_page_response(title="Test Thread", fname="testforum", fid=123,
                 c.link = frag["link"]
             if "cdn_src" in frag:
                 c.cdn_src = frag["cdn_src"]
-        users[p["author_id"]] = p.get("author_name", "")
-    for uid, name in users.items():
+        users[p["author_id"]] = (p.get("author_name", ""),
+                                 p.get("author_portrait", ""))
+    for uid, (name, portrait) in users.items():
         u = res.data.user_list.add()
         u.id = uid
         u.name = name
+        u.portrait = portrait
     return res.SerializeToString()
 
 
@@ -303,6 +305,123 @@ def test_repeated_image_gets_a_revisit_record_not_silently_dropped():
           "its second occurrence, not silently dropped with no trace")
 
 
+def test_avatars_fetched_for_post_and_comment_authors_deduped_by_portrait():
+    """A real, confirmed gap an audit found: user avatars were not being
+    archived at all. A user's `User.portrait` value appended to
+    AVATAR_BASE is their real avatar url (confirmed live). Fetched for
+    both post authors (via the user_list cross-reference) and comment
+    authors (via their own embedded User message) -- a real, separate bug
+    this same audit found: a comment's own top-level `author_id` field is
+    NOT populated by this API (confirmed live, always 0); the real id is
+    in the nested `author.id` instead, which is why dedup here is keyed
+    by portrait value, not author_id."""
+    page = _build_page_response(posts=[
+        {"id": 1, "floor": 1, "time": 1600000000, "author_id": 10,
+         "author_name": "alice", "author_portrait": "tb.1.alice",
+         "content": [{"type": 0, "text": "op"}], "sub_post_number": 1},
+        {"id": 2, "floor": 2, "time": 1600000000, "author_id": 10,
+         "author_name": "alice", "author_portrait": "tb.1.alice",
+         "content": [{"type": 0, "text": "second post, same author"}]},
+    ])
+
+    floor_res = PbFloorResIdl_pb2.PbFloorResIdl()
+    floor_res.error.errorno = 0
+    sp = floor_res.data.subpost_list.add()
+    sp.id = 100
+    sp.floor = 1
+    sp.time = 1600000001
+    # Confirmed-live quirk: the top-level author_id is left at its
+    # protobuf default (0) here deliberately, matching the real API.
+    sp.author.id = 20
+    sp.author.name = "bob"
+    sp.author.portrait = "tb.1.bob"
+    c = sp.content.add()
+    c.type = 0
+    c.text = "a reply"
+    floor_body = floor_res.SerializeToString()
+
+    empty_floor_res = PbFloorResIdl_pb2.PbFloorResIdl()
+    empty_floor_res.error.errorno = 0
+    empty_floor_body = empty_floor_res.SerializeToString()
+
+    calls = []
+    floor_calls = []
+
+    def fake_http_request(url, method="GET", data=None, headers=None, **kw):
+        calls.append(url)
+        if "pb/floor" in url:
+            floor_calls.append(url)
+            return _fake_response(
+                200, floor_body if len(floor_calls) == 1 else empty_floor_body)
+        if "himg.bdimg.com" in url:
+            return _fake_response(200, b"\xff\xd8\xff-avatar-bytes",
+                                  {"Content-Type": "image/jpeg"})
+        return _fake_response(200, page)
+
+    real = tiebacore.http_request
+    tiebacore.http_request = fake_http_request
+    tmp = tempfile.mkdtemp()
+    try:
+        rec = tiebacore.archive_thread(42, tmp, warc=None, delay=0,
+                                       log=lambda *_: None)
+    finally:
+        tiebacore.http_request = real
+
+    assert rec["posts"][0]["comments"][0]["author_id"] == 20
+    # alice's avatar fetched once for two posts (deduped), bob's once.
+    avatar_calls = [c for c in calls if "himg.bdimg.com" in c]
+    assert len(avatar_calls) == 2
+    assert set(rec["avatar_paths"].keys()) == {"tb.1.alice", "tb.1.bob"}
+    print("test_core: avatars are fetched for both post and comment "
+          "authors, deduped by portrait value (not the comment's own "
+          "unreliable author_id field)")
+
+
+def test_avatar_dedup_survives_the_api_s_volatile_cache_busting_suffix():
+    """A second real bug this same audit found, via a live end-to-end run:
+    `User.portrait` carries a `?t=<timestamp>` suffix that the API changes
+    on every single response -- even for the very same physical user
+    within one thread -- so naive dedup keyed on the raw portrait string
+    re-fetches and re-saves the same avatar several times per thread
+    (confirmed live). The image bytes are identical with or without the
+    suffix (confirmed live), so it must be stripped before use as a key."""
+    page = _build_page_response(posts=[
+        {"id": 1, "floor": 1, "time": 1600000000, "author_id": 10,
+         "author_name": "alice", "author_portrait": "tb.1.alice?t=111",
+         "content": [{"type": 0, "text": "op"}]},
+        {"id": 2, "floor": 2, "time": 1600000000, "author_id": 10,
+         "author_name": "alice", "author_portrait": "tb.1.alice?t=222",
+         "content": [{"type": 0, "text": "second post, same author, "
+                      "different cache-busting suffix"}]},
+    ])
+
+    calls = []
+
+    def fake_http_request(url, method="GET", data=None, headers=None, **kw):
+        calls.append(url)
+        if "himg.bdimg.com" in url:
+            return _fake_response(200, b"\xff\xd8\xff-avatar-bytes",
+                                  {"Content-Type": "image/jpeg"})
+        return _fake_response(200, page)
+
+    real = tiebacore.http_request
+    tiebacore.http_request = fake_http_request
+    tmp = tempfile.mkdtemp()
+    try:
+        rec = tiebacore.archive_thread(42, tmp, warc=None, delay=0,
+                                       log=lambda *_: None)
+    finally:
+        tiebacore.http_request = real
+
+    avatar_calls = [c for c in calls if "himg.bdimg.com" in c]
+    assert len(avatar_calls) == 1
+    assert set(rec["avatar_paths"].keys()) == {"tb.1.alice"}
+    assert avatar_calls[0].endswith("tb.1.alice")
+    print("test_core: avatar dedup strips the API's volatile cache-busting "
+          "suffix, so the same user's avatar is only fetched once per "
+          "thread even when the API varies the suffix across responses")
+
+
 def test_extract_outlinks():
     outlinks = tiebacore.extract_outlinks(
         ["see https://example.com/ref and https://tieba.baidu.com/p/1"])
@@ -386,6 +505,8 @@ def main():
     test_comments_fetched_for_posts_with_subposts()
     test_comment_images_and_links_get_the_same_treatment_as_post_fragments()
     test_repeated_image_gets_a_revisit_record_not_silently_dropped()
+    test_avatars_fetched_for_post_and_comment_authors_deduped_by_portrait()
+    test_avatar_dedup_survives_the_api_s_volatile_cache_busting_suffix()
     test_extract_outlinks()
     test_frag_type_mapping()
     test_warc_output_shape()

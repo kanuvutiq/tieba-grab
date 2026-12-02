@@ -8,10 +8,11 @@ seeder: `tieba-items`.
 
 Every thread's full post history -- title, forum, author, every top-level
 post across every page regardless of length, every post's "楼中楼"
-(floor-within-floor) sub-replies, embedded images, and thread-level video
--- archived via the site's real, anonymous, page-numbered **app-client
-API**, not the web frontend. See "Why not the web UI" below for why that
-distinction matters and isn't a shortcut.
+(floor-within-floor) sub-replies, embedded images, thread-level video, and
+each distinct post/comment author's avatar -- archived via the site's
+real, anonymous, page-numbered **app-client API**, not the web frontend.
+See "Why not the web UI" below for why that distinction matters and isn't
+a shortcut.
 
 ## Why not the web UI
 
@@ -115,6 +116,27 @@ sibling project for the same classes of mistake:
   multi-item batch via `pipeline.py`, the same convention this project's
   gaia-grab/bowlroll-grab siblings use) and writes a proper WARC
   `revisit` record for a real repeat instead.
+* **User avatars were never archived at all.** Confirmed live that a
+  user's `User.portrait` field, appended to
+  `https://himg.bdimg.com/sys/portrait/item/`, is their real avatar
+  image url. Now fetched once per distinct user per thread, for both
+  post authors (via the response's `user_list` cross-reference) and
+  comment authors (via each comment's own embedded `User` message).
+  Finding this surfaced two more real bugs:
+  * A comment's own top-level `author_id` field is never populated by
+    the real API (confirmed live, always `0`); the real id lives in the
+    nested `author.id` field instead. Dedup is therefore keyed on the
+    portrait value, not `author_id`.
+  * `User.portrait` carries a volatile `?t=<timestamp>` cache-busting
+    suffix that the API changes on every response, even for the very
+    same physical user within one thread -- confirmed live, by the
+    same real user's avatar being fetched 3 separate times under 3
+    different portrait+suffix keys in one single-page thread. The image
+    bytes behind the url are identical with or without the suffix
+    (confirmed live), so it's stripped before being used as a dedup key
+    or as part of the fetch url. After the fix, a live rerun of the
+    same thread recorded exactly 7 distinct avatars, matching the 7
+    real distinct users, down from 13 redundant fetches beforehand.
 
 Checked and found clean (not bugs): the main pagination loop stops on the
 API's own authoritative `page.total_page` field (with an empty-post-list

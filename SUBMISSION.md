@@ -130,7 +130,8 @@ from a small sample, not a precise one.
   verified download URL pattern found for the `voice_md5` identifier this
   API exposes) -- see README "Known gaps."
 
-## 3a. A post-release audit found and fixed two real bugs
+## 3a. A post-release audit found and fixed two real bugs, and a direct
+question surfaced a third
 
 Prompted by a real pagination bug this warrior's gaia-grab sibling found
 in its own codebase, every sibling project (including this one) was
@@ -161,10 +162,31 @@ link class of bug gaia-grab found in its own HTML-scraped pagination,
 since this project talks to a structured protobuf API instead, with no
 HTML page chrome to be fooled by.
 
+Separately, a direct question ("does this save user avatars?") revealed
+user avatars were not being archived at all. Confirmed live that a
+user's `User.portrait` field, appended to
+`https://himg.bdimg.com/sys/portrait/item/`, is a real avatar image url.
+Implementing the fetch (once per distinct user per thread, for both post
+authors via `user_list` and comment authors via each comment's own
+embedded `User` message) surfaced two more real bugs:
+
+* A comment's own top-level `author_id` field is never populated by the
+  real API (confirmed live, always `0`); the real id is in the nested
+  `author.id` field instead, so dedup had to be keyed on portrait value,
+  not `author_id`.
+* `User.portrait` carries a volatile `?t=<timestamp>` suffix the API
+  changes on every response, even for the same physical user within one
+  thread -- confirmed live, by the same real user's avatar being fetched
+  3 separate times under 3 different keys in one single-page thread. The
+  bytes behind the url are identical with or without the suffix
+  (confirmed live), so it is stripped before use as a dedup key. A live
+  rerun of the same thread after the fix recorded exactly 7 distinct
+  avatars, matching the 7 real distinct users.
+
 ## 4. Test status
 
 ```
-$ python3 tests/test_core.py      # 9 assertions, all pass
+$ python3 tests/test_core.py      # 10 assertions, all pass
 $ python3 tests/test_pipeline.py  # 8 assertions, all pass
 ```
 

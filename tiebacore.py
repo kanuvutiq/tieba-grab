@@ -95,6 +95,13 @@ from tbproto.get_comments import PbFloorReqIdl_pb2, PbFloorResIdl_pb2
 
 BASE = "https://tiebac.baidu.com"
 PAGE_URL = BASE + "/c/f/pb/page?cmd=302001"
+# A user's `User.portrait` field value, appended directly to this base, is
+# their real avatar image url -- confirmed live (a real portrait value
+# pulled from a real thread's own user_list resolved to a genuine, direct
+# HTTP 200 JPEG, both with and without the `?t=...` cache-busting suffix
+# some portrait values already carry). This was a real, confirmed gap an
+# audit found: user avatars were not being archived at all.
+AVATAR_BASE = "https://himg.bdimg.com/sys/portrait/item/"
 UA = "tieba-grab/0.1 (+https://github.com/kanuvutiq/tieba-grab)"
 CLIENT_VERSION = "12.64.1.1"   # aiotieba's LEGACY_VERSION; works for get_posts
 BOUNDARY = "-*endfield-"
@@ -333,9 +340,16 @@ def fetch_comments_all(tid, pid, warc=None, log=print, delay=0.0):
         for sp in res.data.subpost_list:
             frags = [f for f in (_frag_to_dict(c) for c in sp.content) if f]
             out.append({
+                # SubPostList's own top-level author_id field is NOT
+                # populated by this API in testing (confirmed live: always
+                # 0) -- the real id is in the nested `author` User message
+                # instead (confirmed live: a real id, e.g. 109685758, for
+                # the exact same sub-reply). A real, confirmed bug an
+                # audit found: this used to read the wrong (empty) field.
                 "id": sp.id, "floor": sp.floor, "time": sp.time,
-                "author_id": sp.author_id,
+                "author_id": sp.author.id,
                 "author_name": sp.author.name or sp.author.name_show,
+                "author_portrait": sp.author.portrait,
                 "content": frags,
             })
         pn += 1
@@ -351,6 +365,7 @@ def _post_to_dict(post, users_by_id):
         "id": post.id, "floor": post.floor, "time": post.time,
         "author_id": post.author_id,
         "author_name": (user.name or user.name_show) if user else "",
+        "author_portrait": user.portrait if user else "",
         "content": frags,
         "sub_post_number": post.sub_post_number,
     }
@@ -423,18 +438,57 @@ def _collect_fragments(frags, name_prefix, out_dir, warc, log, delay,
                 time.sleep(delay)
 
 
+def _fetch_avatar_if_new(portrait, author_id, avatar_paths, out_dir, warc,
+                         log, delay, seen_images):
+    """Fetches one user's avatar (see AVATAR_BASE) the first time their
+    `portrait` value is seen in this thread -- keyed by the portrait
+    string itself, not `author_id` (a real, confirmed case found live: a
+    comment author's real numeric id can be 0 when the API doesn't
+    populate it for that response, which would make an id-keyed dict
+    silently conflate distinct anonymous-looking users; the portrait
+    value is the one thing guaranteed unique per real distinct avatar).
+
+    The API appends a volatile `?t=<timestamp>` cache-busting suffix to
+    `portrait` that changes on every single response, even for the same
+    physical user within one thread fetch -- confirmed live, the same
+    user's portrait came back with three different `?t=` values across
+    one thread. The image bytes behind the URL are identical with or
+    without that suffix (also confirmed live), so it is stripped before
+    using `portrait` as a dict key or building the fetch URL; otherwise
+    dedup would silently fail and the same avatar would be refetched and
+    rewritten under the same filename several times per thread.
+    `seen_images` still provides the WARC-level `revisit` record if the
+    exact same portrait recurs across different threads in one batch."""
+    portrait = portrait.split("?", 1)[0] if portrait else portrait
+    if not portrait or portrait in avatar_paths:
+        return
+    name = "user_%d_avatar" % author_id if author_id else (
+        "user_avatar_%d" % len(avatar_paths))
+    path = fetch_image(AVATAR_BASE + portrait, out_dir, name, warc, log,
+                       seen_images=seen_images)
+    if path:
+        avatar_paths[portrait] = path
+    if delay:
+        time.sleep(delay)
+
+
 def archive_thread(tid, out_dir, warc=None, delay=0.0, log=print,
                    seen_images=None):
     """Archive every post of one thread, across every page, regardless of
     length. Returns a manifest dict.
 
+    Also archives every distinct post/comment author's avatar (a real,
+    confirmed gap an audit found -- see AVATAR_BASE/_fetch_avatar_if_new),
+    into `rec["avatar_paths"]` (keyed by the user's own `portrait` value).
+
     `seen_images`, when given, is a dict the caller owns across a whole
     batch (one multi-item WARC): the same image url repeated within one
-    thread (a reposted sticker/meme, confirmed real and common) or across
-    different threads in one batch is deduped via a WARC `revisit` record
-    instead of re-fetched. A real, confirmed audit finding: an earlier
-    version of this function used a bare, thread-local `set()` instead,
-    which silently dropped a repeat with NO WARC trace at all (not merely
+    thread (a reposted sticker/meme, confirmed real and common -- the same
+    applies to a frequent poster's avatar) or across different threads in
+    one batch is deduped via a WARC `revisit` record instead of
+    re-fetched. A real, confirmed audit finding: an earlier version of
+    this function used a bare, thread-local `set()` instead, which
+    silently dropped a repeat with NO WARC trace at all (not merely
     inefficient -- genuinely losing the fact that a later post/comment also
     referenced that image), the same class of bug this project's gaia-grab
     sibling found and fixed in its own image fetcher."""
@@ -444,7 +498,7 @@ def archive_thread(tid, out_dir, warc=None, delay=0.0, log=print,
     rec = {"id": tid, "status": None, "title": None, "forum": None,
           "author": None, "reply_num": None, "create_time": None,
           "posts": [], "pages_fetched": 0, "outlinks": [],
-          "image_paths": [], "video_path": None}
+          "image_paths": [], "video_path": None, "avatar_paths": {}}
 
     page_url = PAGE_URL + "&kz=%d&pn=1" % tid
     rec["page_url"] = page_url
@@ -479,10 +533,16 @@ def archive_thread(tid, out_dir, warc=None, delay=0.0, log=print,
 
         for post in data.post_list:
             pd = _post_to_dict(post, users_by_id)
+            _fetch_avatar_if_new(pd["author_portrait"], pd["author_id"],
+                                rec["avatar_paths"], out_dir, warc, log,
+                                delay, seen_images)
             if post.sub_post_number:
                 pd["comments"] = fetch_comments_all(
                     tid, post.id, warc=warc, log=log, delay=delay)
                 for c in pd["comments"]:
+                    _fetch_avatar_if_new(c["author_portrait"], c["author_id"],
+                                        rec["avatar_paths"], out_dir, warc,
+                                        log, delay, seen_images)
                     _collect_fragments(
                         c["content"], "post_%d_comment_%d" % (post.id, c["id"]),
                         out_dir, warc, log, delay, all_texts,
@@ -511,6 +571,8 @@ def archive_thread(tid, out_dir, warc=None, delay=0.0, log=print,
     rec["status"] = "archived"
     total_comments = sum(len(p["comments"]) for p in rec["posts"])
     log("thread %d: %r, %d post(s) + %d comment(s) across %d page(s), "
-       "%d image(s)" % (tid, rec["title"], len(rec["posts"]), total_comments,
-                        rec["pages_fetched"], len(rec["image_paths"])))
+       "%d image(s), %d distinct user avatar(s)" % (
+           tid, rec["title"], len(rec["posts"]), total_comments,
+           rec["pages_fetched"], len(rec["image_paths"]),
+           len(rec["avatar_paths"])))
     return rec
