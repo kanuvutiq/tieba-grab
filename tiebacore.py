@@ -316,7 +316,7 @@ def _pack_comments_request(tid, pid, pn):
     return req.SerializeToString()
 
 
-def fetch_comments_all(tid, pid, warc=None, log=print, delay=0.0):
+def fetch_comments_all(tid, pid, warc=None, log=print, delay=0.0, max_pages=2000):
     """Every "楼中楼" (floor-within-floor) sub-reply under one post.
     Confirmed live that the response's own `page.total_count` can overstate
     what is actually retrievable (some counted sub-replies are themselves
@@ -325,10 +325,15 @@ def fetch_comments_all(tid, pid, warc=None, log=print, delay=0.0):
     has been system-folded") -- so this stops on the first empty page
     rather than trusting total_count, the same "believe what you can
     actually fetch, not a summary number" principle as counting archived
-    items elsewhere in this project family."""
+    items elsewhere in this project family.
+
+    max_pages is a safety cap, not an expected real limit: nothing stops a
+    buggy or adversarial response from returning a non-empty page forever,
+    and without a cap that would hang this one post indefinitely instead
+    of archiving what it fetched and moving on."""
     out = []
     pn = 1
-    while True:
+    while pn <= max_pages:
         payload = _pack_comments_request(tid, pid, pn)
         body = _multipart_body(payload)
         status, resp_body, hdrs = http_request(
@@ -365,6 +370,9 @@ def fetch_comments_all(tid, pid, warc=None, log=print, delay=0.0):
         pn += 1
         if delay:
             time.sleep(delay)
+    else:
+        log("  warning: sub-replies for post %d hit the %d-page safety cap"
+           % (pid, max_pages))
     return out
 
 
@@ -483,7 +491,7 @@ def _fetch_avatar_if_new(portrait, author_id, avatar_paths, out_dir, warc,
 
 
 def archive_thread(tid, out_dir, warc=None, delay=0.0, log=print,
-                   seen_images=None):
+                   seen_images=None, max_pages=2000):
     """Archive every post of one thread, across every page, regardless of
     length. Returns a manifest dict.
 
@@ -570,6 +578,9 @@ def archive_thread(tid, out_dir, warc=None, delay=0.0, log=print,
         if total_page and pn >= total_page:
             break
         if not data.post_list:
+            break
+        if pn >= max_pages:
+            log("  warning: thread %d hit the %d-page safety cap" % (tid, max_pages))
             break
         pn += 1
         if delay:

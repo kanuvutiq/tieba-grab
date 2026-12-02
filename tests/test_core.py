@@ -125,6 +125,35 @@ def test_multi_page_thread_stops_at_total_page():
           "stops exactly at total_page, however long the thread is")
 
 
+def test_archive_thread_stops_at_page_safety_cap_when_total_page_is_unusable():
+    """A scaling safety net, not an expected real case: if total_page were
+    ever 0/missing and post_list never came back empty, this must still
+    terminate instead of hanging the whole thread indefinitely."""
+    calls = []
+
+    def fake_http_request(url, method="GET", data=None, headers=None, **kw):
+        calls.append(1)
+        pn = len(calls)
+        page = _build_page_response(posts=[
+            {"id": pn, "floor": pn, "time": 1600000000, "author_id": 1,
+             "author_name": "a", "content": [{"type": 0, "text": "p%d" % pn}]},
+        ], total_page=0, current_page=pn)
+        return _fake_response(200, page)
+
+    real = tiebacore.http_request
+    tiebacore.http_request = fake_http_request
+    try:
+        rec = tiebacore.archive_thread(42, tempfile.mkdtemp(), warc=None,
+                                       delay=0, log=lambda *_: None,
+                                       max_pages=3)
+    finally:
+        tiebacore.http_request = real
+    assert len(calls) == 3
+    assert rec["pages_fetched"] == 3
+    print("test_core: archive_thread stops at its page safety cap when "
+          "total_page is unusable and post_list never comes back empty")
+
+
 def test_deleted_thread():
     body = _build_error_response()
 
@@ -193,6 +222,41 @@ def test_comments_fetched_for_posts_with_subposts():
         {"type": "text", "text": "a reply"}]
     print("test_core: archive_thread fetches a post's sub-replies "
           "('楼中楼') via a separate call when sub_post_number > 0")
+
+
+def test_fetch_comments_all_stops_at_page_safety_cap():
+    """A scaling safety net, not an expected real case: if a response ever
+    kept returning a non-empty subpost_list forever, this must still
+    terminate instead of hanging indefinitely."""
+    calls = []
+
+    def fake_http_request(url, method="GET", data=None, headers=None, **kw):
+        calls.append(1)
+        res = PbFloorResIdl_pb2.PbFloorResIdl()
+        res.error.errorno = 0
+        sp = res.data.subpost_list.add()
+        sp.id = len(calls)
+        sp.floor = 1
+        sp.time = 1600000000
+        sp.author_id = 2
+        sp.author.name = "bob"
+        c = sp.content.add()
+        c.type = 0
+        c.text = "reply %d" % len(calls)
+        return _fake_response(200, res.SerializeToString())
+
+    real = tiebacore.http_request
+    tiebacore.http_request = fake_http_request
+    try:
+        out = tiebacore.fetch_comments_all(42, 1, warc=None,
+                                           log=lambda *_: None, delay=0,
+                                           max_pages=3)
+    finally:
+        tiebacore.http_request = real
+    assert len(calls) == 3
+    assert len(out) == 3
+    print("test_core: fetch_comments_all stops at its page safety cap "
+          "instead of looping forever on an always-non-empty response")
 
 
 def test_comment_images_and_links_get_the_same_treatment_as_post_fragments():
@@ -514,8 +578,10 @@ def test_warc_output_shape():
 def main():
     test_single_page_thread()
     test_multi_page_thread_stops_at_total_page()
+    test_archive_thread_stops_at_page_safety_cap_when_total_page_is_unusable()
     test_deleted_thread()
     test_comments_fetched_for_posts_with_subposts()
+    test_fetch_comments_all_stops_at_page_safety_cap()
     test_comment_images_and_links_get_the_same_treatment_as_post_fragments()
     test_repeated_image_gets_a_revisit_record_not_silently_dropped()
     test_avatars_fetched_for_post_and_comment_authors_deduped_by_portrait()
