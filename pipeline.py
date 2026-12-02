@@ -229,12 +229,13 @@ class ArchiveItem(SimpleTask):
                           })
         started = time.time()
         done, bad = [], []
+        seen_images = {}
         try:
             for sub in item["subitems"]:
                 try:
                     rec = tiebacore.archive_thread(
                         sub["id"], item["item_dir"], warc=warc, delay=DELAY,
-                        log=item.log_output)
+                        log=item.log_output, seen_images=seen_images)
                 except Exception as exc:
                     bad.append((sub["name"], "%s: %s" % (type(exc).__name__, exc)))
                     item.log_output("  sub-item failed %s: %s" % (sub["name"], exc))

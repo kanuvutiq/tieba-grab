@@ -169,7 +169,7 @@ def test_archive_item_mixed_outcomes():
     tmp = tempfile.mkdtemp()
     real = tiebacore.archive_thread
 
-    def fake_archive_thread(tid, out_dir, warc=None, delay=0.0, log=print):
+    def fake_archive_thread(tid, out_dir, warc=None, delay=0.0, log=print, seen_images=None):
         if tid == "123":
             return {"id": int(tid), "status": "archived", "title": "T",
                     "forum": {"name": "f"}, "reply_num": 1,
@@ -219,7 +219,7 @@ def test_archive_item_submits_backfeed_when_key_configured():
     real_submit = P.submit_backfeed
     calls = []
 
-    tiebacore.archive_thread = lambda tid, d, warc=None, delay=0.0, log=print: {
+    tiebacore.archive_thread = lambda tid, d, warc=None, delay=0.0, log=print, seen_images=None: {
         "id": int(tid), "status": "archived", "title": "T", "forum": {"name": "f"},
         "reply_num": 0, "posts": [], "pages_fetched": 1, "image_paths": [],
         "video_path": None, "outlinks": ["https://a.example/1"]}
@@ -247,7 +247,7 @@ def test_archive_item_submits_backfeed_when_key_configured():
 def test_archive_item_all_bad_raises():
     tmp = tempfile.mkdtemp()
     real = tiebacore.archive_thread
-    tiebacore.archive_thread = lambda tid, d, warc=None, delay=0.0, log=print: {
+    tiebacore.archive_thread = lambda tid, d, warc=None, delay=0.0, log=print, seen_images=None: {
         "id": int(tid), "status": "not_found"}
     try:
         item = _fake_item(tmp, name="thread:123")

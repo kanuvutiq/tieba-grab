@@ -356,8 +356,24 @@ def _post_to_dict(post, users_by_id):
     }
 
 
-def fetch_image(url, out_dir, out_name, warc, log):
+def fetch_image(url, out_dir, out_name, warc, log, seen_images=None):
+    """`seen_images`, when given, is a dict the caller owns across a whole
+    batch (one multi-item WARC): a repeated image url -- the same sticker/
+    meme reposted within one thread, or the exact same image across
+    different threads in one batch -- gets a WARC `revisit` record instead
+    of being re-fetched. A real, confirmed audit finding: an earlier
+    version of this project had no such mechanism at all (a bare,
+    thread-local `set()` just silently skipped re-fetching a repeat, with
+    no WARC trace of it whatsoever -- not inefficient, genuinely losing
+    the fact that post/comment also referenced that image), the same class
+    of bug this project's gaia-grab sibling found and fixed in its own
+    image fetcher."""
     if not url:
+        return None
+    if seen_images is not None and url in seen_images:
+        prior = seen_images[url]
+        if warc:
+            warc.write_revisit(url, url, prior["date"], prior["digest"])
         return None
     try:
         status, body, hdrs = http_request(url)
@@ -365,9 +381,12 @@ def fetch_image(url, out_dir, out_name, warc, log):
         log("  image fetch failed %s: %s" % (url, exc))
         return None
     ctype = hdrs.get("Content-Type", "image/jpeg")
-    _record(warc, "response", url, body, hdrs, ctype)
+    date_id = _record(warc, "response", url, body, hdrs, ctype)
     if status != 200:
         return None
+    if seen_images is not None and date_id:
+        seen_images[url] = {"date": date_id[0],
+                           "digest": warcutil.sha1_digest(body)}
     ext = {"image/jpeg": "jpg", "image/png": "png", "image/gif": "gif",
           "image/webp": "webp"}.get(ctype.split(";")[0].strip(), "bin")
     import os
@@ -377,10 +396,51 @@ def fetch_image(url, out_dir, out_name, warc, log):
     return path
 
 
-def archive_thread(tid, out_dir, warc=None, delay=0.0, log=print):
+def _collect_fragments(frags, name_prefix, out_dir, warc, log, delay,
+                       all_texts, image_paths, seen_images):
+    """Processes one post's or one comment's own fragment list identically
+    (outlinks from text/link/tiebaplus fragments, image fetch from image
+    fragments) -- a real audit found an earlier version of this only ever
+    called this logic for a POST's own fragments, never for a comment's
+    ("楼中楼" sub-reply) ones, so any image embedded in a reply-to-a-reply
+    was silently never fetched at all, and only "text" fragments (not
+    "link"/"tiebaplus", unlike posts) were ever scanned for outlinks
+    there. Fixed by sharing this one function for both."""
+    for frag in frags:
+        if frag["type"] == "text":
+            all_texts.append(frag["text"])
+        elif frag["type"] == "link":
+            all_texts.append(frag["url"])
+        elif frag["type"] == "tiebaplus":
+            all_texts.append(frag["url"])
+        elif frag["type"] == "image" and frag["url"]:
+            name = "%s_img%d" % (name_prefix, len(image_paths))
+            path = fetch_image(frag["url"], out_dir, name, warc, log,
+                               seen_images=seen_images)
+            if path:
+                image_paths.append(path)
+            if delay:
+                time.sleep(delay)
+
+
+def archive_thread(tid, out_dir, warc=None, delay=0.0, log=print,
+                   seen_images=None):
     """Archive every post of one thread, across every page, regardless of
-    length. Returns a manifest dict."""
+    length. Returns a manifest dict.
+
+    `seen_images`, when given, is a dict the caller owns across a whole
+    batch (one multi-item WARC): the same image url repeated within one
+    thread (a reposted sticker/meme, confirmed real and common) or across
+    different threads in one batch is deduped via a WARC `revisit` record
+    instead of re-fetched. A real, confirmed audit finding: an earlier
+    version of this function used a bare, thread-local `set()` instead,
+    which silently dropped a repeat with NO WARC trace at all (not merely
+    inefficient -- genuinely losing the fact that a later post/comment also
+    referenced that image), the same class of bug this project's gaia-grab
+    sibling found and fixed in its own image fetcher."""
     tid = int(tid)
+    if seen_images is None:
+        seen_images = {}
     rec = {"id": tid, "status": None, "title": None, "forum": None,
           "author": None, "reply_num": None, "create_time": None,
           "posts": [], "pages_fetched": 0, "outlinks": [],
@@ -391,7 +451,6 @@ def archive_thread(tid, out_dir, warc=None, delay=0.0, log=print):
 
     pn = 1
     all_texts = []
-    seen_image_urls = set()
     while True:
         data, err = fetch_posts_page(tid, pn, warc=warc, log=log)
         if data is None:
@@ -413,7 +472,8 @@ def archive_thread(tid, out_dir, warc=None, delay=0.0, log=print):
             rec["create_time"] = t.create_time
             if t.video_info.video_url:
                 vpath = fetch_image(t.video_info.video_url, out_dir,
-                                    "thread_%d_video" % tid, warc, log)
+                                    "thread_%d_video" % tid, warc, log,
+                                    seen_images=seen_images)
                 rec["video_path"] = vpath
             all_texts.append(t.title)
 
@@ -423,30 +483,18 @@ def archive_thread(tid, out_dir, warc=None, delay=0.0, log=print):
                 pd["comments"] = fetch_comments_all(
                     tid, post.id, warc=warc, log=log, delay=delay)
                 for c in pd["comments"]:
-                    for frag in c["content"]:
-                        if frag["type"] == "text":
-                            all_texts.append(frag["text"])
+                    _collect_fragments(
+                        c["content"], "post_%d_comment_%d" % (post.id, c["id"]),
+                        out_dir, warc, log, delay, all_texts,
+                        rec["image_paths"], seen_images)
             else:
                 pd["comments"] = []
             rec["posts"].append(pd)
             if pn == 1 and post.floor == 1:
                 rec["author"] = {"id": pd["author_id"], "name": pd["author_name"]}
-            for frag in pd["content"]:
-                if frag["type"] == "text":
-                    all_texts.append(frag["text"])
-                elif frag["type"] == "link":
-                    all_texts.append(frag["url"])
-                elif frag["type"] == "tiebaplus":
-                    all_texts.append(frag["url"])
-                elif frag["type"] == "image" and frag["url"]:
-                    if frag["url"] not in seen_image_urls:
-                        seen_image_urls.add(frag["url"])
-                        name = "post_%d_img%d" % (post.id, len(rec["image_paths"]))
-                        path = fetch_image(frag["url"], out_dir, name, warc, log)
-                        if path:
-                            rec["image_paths"].append(path)
-                        if delay:
-                            time.sleep(delay)
+            _collect_fragments(
+                pd["content"], "post_%d" % post.id, out_dir, warc, log, delay,
+                all_texts, rec["image_paths"], seen_images)
 
         total_page = data.page.total_page
         if total_page and pn >= total_page:

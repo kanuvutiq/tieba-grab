@@ -193,6 +193,116 @@ def test_comments_fetched_for_posts_with_subposts():
           "('楼中楼') via a separate call when sub_post_number > 0")
 
 
+def test_comment_images_and_links_get_the_same_treatment_as_post_fragments():
+    """A real, confirmed audit finding: an earlier version of this project
+    only ever fetched images and collected link/tiebaplus outlinks from a
+    POST's own fragments, never from a comment's ("楼中楼" sub-reply) ones
+    -- so an image embedded in a reply-to-a-reply was silently never
+    archived at all, and a link/tiebaplus card in one never became an
+    outlink candidate either. Fixed by sharing one fragment-processing
+    function (_collect_fragments) for both."""
+    page = _build_page_response(posts=[
+        {"id": 1, "floor": 1, "time": 1600000000, "author_id": 1,
+         "author_name": "a", "content": [{"type": 0, "text": "op"}],
+         "sub_post_number": 1},
+    ])
+
+    floor_res = PbFloorResIdl_pb2.PbFloorResIdl()
+    floor_res.error.errorno = 0
+    sp = floor_res.data.subpost_list.add()
+    sp.id = 100
+    sp.floor = 1
+    sp.time = 1600000001
+    sp.author_id = 2
+    sp.author.name = "bob"
+    c_img = sp.content.add()
+    c_img.type = 3
+    c_img.cdn_src = "https://imgsrc.baidu.com/comment_image.jpg"
+    c_link = sp.content.add()
+    c_link.type = 1
+    c_link.text = "see this"
+    c_link.link = "https://example.com/from-a-comment"
+    floor_body = floor_res.SerializeToString()
+
+    empty_floor_res = PbFloorResIdl_pb2.PbFloorResIdl()
+    empty_floor_res.error.errorno = 0
+    empty_floor_body = empty_floor_res.SerializeToString()
+
+    calls = []
+
+    def fake_http_request(url, method="GET", data=None, headers=None, **kw):
+        calls.append(url)
+        if "pb/floor" in url:
+            return _fake_response(
+                200, floor_body if len(calls) == 2 else empty_floor_body)
+        if "imgsrc.baidu.com" in url:
+            return _fake_response(200, b"\xff\xd8\xff-jpeg-bytes",
+                                  {"Content-Type": "image/jpeg"})
+        return _fake_response(200, page)
+
+    real = tiebacore.http_request
+    tiebacore.http_request = fake_http_request
+    tmp = tempfile.mkdtemp()
+    try:
+        rec = tiebacore.archive_thread(42, tmp, warc=None, delay=0,
+                                       log=lambda *_: None)
+    finally:
+        tiebacore.http_request = real
+    assert len(rec["image_paths"]) == 1
+    assert rec["image_paths"][0].endswith(".jpg")
+    assert "https://example.com/from-a-comment" in rec["outlinks"]
+    print("test_core: a comment's own image gets fetched and its own "
+          "link gets collected as an outlink, exactly like a post's do")
+
+
+def test_repeated_image_gets_a_revisit_record_not_silently_dropped():
+    """A real, confirmed audit finding: an earlier version of this project
+    used a bare, thread-local set() to skip re-fetching a repeated image
+    url, with NO WARC record at all for the repeat -- not merely
+    inefficient, genuinely losing the fact that a later post also
+    referenced that image. seen_images must produce a proper `revisit`
+    record instead."""
+    page = _build_page_response(posts=[
+        {"id": 1, "floor": 1, "time": 1600000000, "author_id": 1,
+         "author_name": "a",
+         "content": [{"type": 3, "cdn_src": "https://imgsrc.baidu.com/same.jpg"}]},
+        {"id": 2, "floor": 2, "time": 1600000000, "author_id": 1,
+         "author_name": "a",
+         "content": [{"type": 3, "cdn_src": "https://imgsrc.baidu.com/same.jpg"}]},
+    ])
+    calls = []
+
+    def fake_http_request(url, method="GET", data=None, headers=None, **kw):
+        calls.append(url)
+        if "imgsrc.baidu.com" in url:
+            return _fake_response(200, b"\xff\xd8\xff-jpeg-bytes",
+                                  {"Content-Type": "image/jpeg"})
+        return _fake_response(200, page)
+
+    real = tiebacore.http_request
+    tiebacore.http_request = fake_http_request
+    tmp = tempfile.mkdtemp()
+    warc_path = os.path.join(tmp, "test.warc.gz")
+    warc = WarcWriter(warc_path, compress="gzip")
+    try:
+        rec = tiebacore.archive_thread(42, tmp, warc=warc, delay=0,
+                                       log=lambda *_: None)
+    finally:
+        tiebacore.http_request = real
+        warc.close()
+    # Only the FIRST occurrence is a real image fetch; the second must be
+    # a revisit, not silently skipped with no trace at all.
+    image_fetches = [c for c in calls if "imgsrc.baidu.com" in c]
+    assert len(image_fetches) == 1
+    assert len(rec["image_paths"]) == 1
+    import re as _re
+    records = list(warcutil.read_records(warc_path))
+    types = [_re.search(r"WARC-Type:\s*(\S+)", r[0]).group(1) for r in records]
+    assert types.count("revisit") == 1
+    print("test_core: a repeated image url gets a WARC revisit record on "
+          "its second occurrence, not silently dropped with no trace")
+
+
 def test_extract_outlinks():
     outlinks = tiebacore.extract_outlinks(
         ["see https://example.com/ref and https://tieba.baidu.com/p/1"])
@@ -274,6 +384,8 @@ def main():
     test_multi_page_thread_stops_at_total_page()
     test_deleted_thread()
     test_comments_fetched_for_posts_with_subposts()
+    test_comment_images_and_links_get_the_same_treatment_as_post_fragments()
+    test_repeated_image_gets_a_revisit_record_not_silently_dropped()
     test_extract_outlinks()
     test_frag_type_mapping()
     test_warc_output_shape()

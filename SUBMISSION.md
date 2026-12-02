@@ -130,10 +130,41 @@ from a small sample, not a precise one.
   verified download URL pattern found for the `voice_md5` identifier this
   API exposes) -- see README "Known gaps."
 
+## 3a. A post-release audit found and fixed two real bugs
+
+Prompted by a real pagination bug this warrior's gaia-grab sibling found
+in its own codebase, every sibling project (including this one) was
+audited for the same classes of mistake. Two real, confirmed findings,
+both in how comment ("楼中楼" sub-reply) content was handled -- the §3
+"Outlinks" claim above was not actually true before this fix:
+
+* Images embedded in comments were never fetched at all, only images in a
+  thread's own top-level posts -- the image-fetch/outlink logic was only
+  ever invoked on a post's own fragments, never a comment's. A comment's
+  link/tiebaplus fragments were similarly never collected as outlinks
+  (only "text" was, unlike posts). Fixed by sharing one fragment-
+  processing function (`_collect_fragments`) for both.
+* A repeated image url within one thread was silently dropped from the
+  WARC entirely on its second occurrence, with no trace at all -- the
+  original `fetch_image` had no dedup/revisit mechanism whatsoever;
+  `archive_thread` wrapped it in a bare, thread-local `set()` that just
+  skipped a second download with nothing written to the WARC in its
+  place. Fixed: `fetch_image` now accepts a `seen_images` dict (shared
+  across a whole multi-item batch via `pipeline.py`, the same convention
+  this warrior's gaia-grab/bowlroll-grab siblings use) and writes a
+  proper WARC `revisit` record for a real repeat.
+
+Checked and found clean, not a bug: the main pagination loop's stop
+condition is the API's own authoritative `page.total_page` field (with an
+empty-post-list backstop) -- structurally immune to the self-referential-
+link class of bug gaia-grab found in its own HTML-scraped pagination,
+since this project talks to a structured protobuf API instead, with no
+HTML page chrome to be fooled by.
+
 ## 4. Test status
 
 ```
-$ python3 tests/test_core.py      # 7 assertions, all pass
+$ python3 tests/test_core.py      # 9 assertions, all pass
 $ python3 tests/test_pipeline.py  # 8 assertions, all pass
 ```
 

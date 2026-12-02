@@ -92,6 +92,37 @@ measured) averaged ≈39.9 KB/thread (range: 4.8 KB – 176 KB). Times the
 order-of-magnitude figure from a small sample, same as the count estimate
 it's built on. See `SUBMISSION.md` §2a for the full methodology.
 
+## Real bugs found and fixed (post-release audit)
+
+Found during a cross-project audit prompted by a real pagination bug this
+warrior's gaia-grab sibling found in its own codebase -- checking every
+sibling project for the same classes of mistake:
+
+* **Images embedded in comments ("楼中楼" sub-replies) were never fetched
+  at all**, only images in a thread's own top-level posts -- confirmed by
+  reading the code: the image-fetch/outlink-collection logic was only
+  ever called on a post's own `content` fragments, never on a comment's.
+  A comment's own link/tiebaplus fragments were similarly never collected
+  as outlinks (only "text" fragments were, unlike posts, which also
+  collect link/tiebaplus). Fixed by sharing one fragment-processing
+  function for both posts and comments.
+* **A repeated image url within one thread was silently dropped from the
+  WARC entirely on its second occurrence**, with no trace of it at all --
+  not merely re-fetched inefficiently, genuinely lost. The original code
+  used a bare, thread-local `set()` just to skip a second download, with
+  no revisit mechanism and no cross-batch sharing at all. Fixed:
+  `fetch_image` now accepts a `seen_images` dict (shared across a whole
+  multi-item batch via `pipeline.py`, the same convention this project's
+  gaia-grab/bowlroll-grab siblings use) and writes a proper WARC
+  `revisit` record for a real repeat instead.
+
+Checked and found clean (not bugs): the main pagination loop stops on the
+API's own authoritative `page.total_page` field (with an empty-post-list
+backstop), not on any content-comparison heuristic -- structurally immune
+to the self-referential-link class of bug gaia-grab found in its own,
+HTML-scraped pagination, since this project talks to a structured
+protobuf API instead.
+
 ## Known gaps
 
 * **Voice messages**: metadata (md5, duration) recorded; audio bytes not
