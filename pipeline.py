@@ -77,7 +77,7 @@ VERSION = "20261202.01"
 USER_AGENT = tiebacore.UA
 OPERATOR = "Archive Team"
 TRACKER_ID = "tieba"
-TRACKER_HOST = "legacy-api.arpa.li"
+TRACKER_HOST = "v1.api.tracker.archiveteam.org"
 MULTI_ITEM_SIZE = 10   # a single long thread can be hundreds of pages of
                       # posts plus their sub-replies and images; a smaller
                       # batch than a plain-HTML-only project keeps one
