@@ -8,12 +8,15 @@ match this flatter directory layout, from
 reference implementation of Baidu Tieba's client protocol -- released into
 the public domain (Unlicense), confirmed from its own `LICENSE` file.
 
-This is reused rather than reimplemented for the same reason this project's
-sibling projects import `warcio` directly instead of hand-rolling WARC
-serialization: these are mechanical, protoc-generated wire-format
-descriptors, not meaningful logic worth re-deriving from scratch, and
-getting a field number or type wrong here would silently corrupt every
-capture rather than fail loudly.
+This is reused rather than reimplemented because these are mechanical,
+protoc-generated wire-format descriptors, not meaningful logic worth
+re-deriving from scratch, and getting a field number or type wrong here
+would silently corrupt every capture rather than fail loudly -- unlike
+`warcutil.py`'s hand-rolled WARC/1.0 writer (shared with this project's
+siblings), which is simple enough, and small enough, to own outright
+rather than depend on a third-party library for (see its own module
+docstring for why: ArchiveTeam's own wiki rates `warcio` "No" for writing
+WARCs).
 
 `tiebacore.py` only vendors the request/response logic it actually needs
 (`PbPageReqIdl`/`PbPageResIdl` for `get_posts`, i.e. fetching a thread's

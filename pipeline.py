@@ -77,7 +77,7 @@ VERSION = "20261202.01"
 USER_AGENT = tiebacore.UA
 OPERATOR = "Archive Team"
 TRACKER_ID = "tieba"
-TRACKER_HOST = "v1.api.tracker.archiveteam.org"
+TRACKER_HOST = "legacy-api.arpa.li"
 MULTI_ITEM_SIZE = 10   # a single long thread can be hundreds of pages of
                       # posts plus their sub-replies and images; a smaller
                       # batch than a plain-HTML-only project keeps one
@@ -221,10 +221,11 @@ class ArchiveItem(SimpleTask):
                           extra_fields={
                               "operator": OPERATOR,
                               "http-header-user-agent": USER_AGENT,
-                              "tieba-dld-script-version": VERSION,
-                              "tieba-item":
+                              "x-wget-at-project-version": VERSION,
+                              "x-wget-at-project-name": TRACKER_ID,
+                              "x-wget-at-project-item-name":
                                   item["item_name"].replace("\0", " ")[:200],
-                              "tieba-item-count": str(item["item_count"]),
+                              "x-wget-at-project-item-count": str(item["item_count"]),
                               "archiver": SOFTWARE,
                           })
         started = time.time()

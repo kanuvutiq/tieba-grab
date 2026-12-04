@@ -193,9 +193,10 @@ def test_archive_item_mixed_outcomes():
         for want in ("software: " + warcutil.SOFTWARE,
                      "format: WARC File Format 1.0",
                      "operator: Archive Team",
-                     "tieba-dld-script-version: " + P.VERSION,
-                     "tieba-item: thread:123 thread:456",
-                     "tieba-item-count: 2"):
+                     "x-wget-at-project-version: " + P.VERSION,
+                     "x-wget-at-project-name: " + P.TRACKER_ID,
+                     "x-wget-at-project-item-name: thread:123 thread:456",
+                     "x-wget-at-project-item-count: 2"):
             assert want in fields, "missing warcinfo field: %s\nhave: %s" % (
                 want, fields)
 
@@ -315,7 +316,7 @@ def test_pipeline_shape():
     ], names
     get_item_call = _TrackerTask.calls[0]
     assert get_item_call[1][0] == (
-        "https://v1.api.tracker.archiveteam.org/tieba/multi=%d/" % P.MULTI_ITEM_SIZE
+        "https://legacy-api.arpa.li/tieba/multi=%d/" % P.MULTI_ITEM_SIZE
     ), get_item_call
     print("test_pipeline: canonical stage order, /multi=%d/ tracker url"
           % P.MULTI_ITEM_SIZE)
