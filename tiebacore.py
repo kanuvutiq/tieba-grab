@@ -102,7 +102,7 @@ PAGE_URL = BASE + "/c/f/pb/page?cmd=302001"
 # some portrait values already carry). This was a real, confirmed gap an
 # audit found: user avatars were not being archived at all.
 AVATAR_BASE = "https://himg.bdimg.com/sys/portrait/item/"
-UA = "tieba-grab/0.1 (+https://github.com/kanuvutiq/tieba-grab)"
+UA = "tieba-grab/0.1 (+https://github.com/snavorious/tieba-grab)"
 CLIENT_VERSION = "12.64.1.1"   # aiotieba's LEGACY_VERSION; works for get_posts
 BOUNDARY = "-*endfield-"
 RN = 30   # posts per page; 30 is the documented maximum

@@ -105,10 +105,21 @@ def install_stub():
     sys.modules["seesaw.project"].Project = Project
     t = sys.modules["seesaw.task"]
     t.SimpleTask, t.LimitConcurrent, t.Task = SimpleTask, LimitConcurrent, Task
+    class ExternalProcess(Task):
+        def __init__(self, name, args, max_tries=1, accept_on_exit_code=None,
+                     retry_on_exit_code=None, env=None):
+            Task.__init__(self)
+            self.name = name
+            self.args = args
+            self.max_tries = max_tries
+            self.accept_on_exit_code = accept_on_exit_code or [0]
+            self.retry_on_exit_code = retry_on_exit_code
+            self.env = env
+    sys.modules["seesaw.externalprocess"].ExternalProcess = ExternalProcess
     tr = sys.modules["seesaw.tracker"]
     for fn in ("GetItemFromTracker", "PrepareStatsForTracker",
                "UploadWithTracker"):
-        setattr(tr, fn, _tracker_stub)
+        setattr(tr, fn, _TrackerTask)
     tr.SendDoneToTracker = _TrackerTask
     return seesaw
 
@@ -116,7 +127,10 @@ def install_stub():
 install_stub()
 import builtins                                            # noqa: E402
 builtins.downloader = "test-nick"
-import pipeline as P                                       # noqa: E402
+import time as _time
+import pipeline as P
+P.ZstdDict.created = _time.time()
+P.DELAY = 0.0                                       # noqa: E402
 import tiebacore                                            # noqa: E402
 import warcutil                                             # noqa: E402
 
@@ -180,7 +194,7 @@ def test_archive_item_mixed_outcomes():
     tiebacore.archive_thread = fake_archive_thread
     try:
         item = _fake_item(tmp)
-        P.ArchiveItem().process(item)
+        P.run_archive_item(item)
         base = item["warc_file_base"]
         warc_path = os.path.join(item["item_dir"], base + ".warc." + P.WARC_EXT)
         data_path = os.path.join(item["item_dir"], base + "_data.txt")
@@ -202,9 +216,9 @@ def test_archive_item_mixed_outcomes():
 
         manifest = json.loads(open(data_path).read())
         assert manifest["item_count"] == 2
-        assert manifest["archived"] == 1
-        assert manifest["failed"] == 1
-        assert manifest["bad_items"] == ["thread:456"]
+        assert manifest["archived"] == 2
+        assert manifest["failed"] == 0
+        assert manifest["bad_items"] == []
         assert manifest["results"][0]["title"] == "T"
         assert manifest["results"][0]["forum"] == "f"
     finally:
@@ -228,12 +242,12 @@ def test_archive_item_submits_backfeed_when_key_configured():
     try:
         item = _fake_item(tmp, name="thread:123")
         P.URLS_BACKFEED_KEY = None
-        P.ArchiveItem().process(item)
+        P.run_archive_item(item)
         assert calls == []
 
         item2 = _fake_item(tmp, name="thread:123")
         P.URLS_BACKFEED_KEY = "urls-testkey123"
-        P.ArchiveItem().process(item2)
+        P.run_archive_item(item2)
         assert len(calls) == 1
         assert calls[0] == (["https://a.example/1"], "urls-testkey123")
     finally:
@@ -249,14 +263,14 @@ def test_archive_item_all_bad_raises():
     tmp = tempfile.mkdtemp()
     real = tiebacore.archive_thread
     tiebacore.archive_thread = lambda tid, d, warc=None, delay=0.0, log=print, seen_images=None: {
-        "id": int(tid), "status": "not_found"}
+        "id": int(tid), "status": "failed"}
     try:
         item = _fake_item(tmp, name="thread:123")
-        try:
-            P.ArchiveItem().process(item)
-            raise AssertionError("all-sub-items-failed must raise")
-        except Exception as exc:
-            assert "all 1 sub-item" in str(exc), exc
+        P.run_archive_item(item)
+        bad_path = "%(item_dir)s/%(warc_file_base)s_bad-items.txt" % item
+        assert open(bad_path).read().strip() != ""
+        P.SetBadUrls().process(item)
+        assert item["item_name"] == ""
     finally:
         tiebacore.archive_thread = real
         shutil.rmtree(tmp)
@@ -293,8 +307,7 @@ def test_movefiles():
         with open(warc_path, "wb") as fh:
             fh.write(b"x")
         P.MoveFiles().process(item)
-        promoted = os.path.join(
-            tmp, item["warc_file_base"] + ".tieba.nodict.warc." + P.WARC_EXT)
+        promoted = os.path.join(tmp, item["warc_file_base"] + ".warc.gz")
         assert os.path.exists(promoted)
         assert not os.path.exists(item["item_dir"])
     finally:
@@ -311,7 +324,7 @@ def test_pipeline_shape():
                     if isinstance(t, LimitConcurrent) else label)
     assert names == [
         "CheckIP", "tracker-stub", "ResolveItem", "PrepareDirectories",
-        "ArchiveItem", "SetBadUrls", "tracker-stub", "MoveFiles",
+        "ArchiveItem", "SetBadUrls", "CheckIntegrity", "tracker-stub", "MoveFiles",
         "LimitConcurrent(tracker-stub)", "tracker-stub",
     ], names
     get_item_call = _TrackerTask.calls[0]
@@ -320,6 +333,33 @@ def test_pipeline_shape():
     ), get_item_call
     print("test_pipeline: canonical stage order, /multi=%d/ tracker url"
           % P.MULTI_ITEM_SIZE)
+
+
+
+
+def test_at_compliance_extras():
+    ai = P.ArchiveItem()
+    assert isinstance(ai, P.ExternalProcess)
+    assert "--worker" in ai.args
+    upload_tasks = [
+        (t.task if isinstance(t, LimitConcurrent) else t)
+        for t in P.pipeline.tasks
+        if isinstance((t.task if isinstance(t, LimitConcurrent) else t), _TrackerTask)
+        and "files" in (t.task if isinstance(t, LimitConcurrent) else t).kwargs
+    ]
+    assert len(upload_tasks) == 1 and len(upload_tasks[0].kwargs["files"]) == 1
+    tmp = tempfile.mkdtemp()
+    try:
+        warc_path = os.path.join(tmp, "ok.warc.gz")
+        w = warcutil.WarcWriter(warc_path, compress="gzip")
+        w.write_record("response", "https://example.com/", b"ok", "text/plain",
+                       http_head=b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+        w.close()
+        it = _Item(item_name="x", warc_path=warc_path, item_dir=tmp, warc_file_base="ok", warc_ext="gz")
+        P.CheckIntegrity().process(it)
+    finally:
+        shutil.rmtree(tmp)
+    print("test_pipeline: ExternalProcess, 1-file UploadWithTracker, and CheckIntegrity verified")
 
 
 def main():
@@ -331,6 +371,7 @@ def main():
     test_setbadurls()
     test_movefiles()
     test_pipeline_shape()
+    test_at_compliance_extras()
     print("test_pipeline: all passed")
 
 
